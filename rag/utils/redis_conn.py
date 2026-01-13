@@ -17,6 +17,7 @@
 import asyncio
 import logging
 import json
+import os
 import uuid
 
 import valkey as redis
@@ -113,7 +114,9 @@ class RedisDB:
 
     def __init__(self):
         self.REDIS = None
+        self._pool = None
         self.config = REDIS
+        self._lock = asyncio.Lock() if asyncio else None
         self.__open__()
 
     def register_scripts(self) -> None:
@@ -123,26 +126,56 @@ class RedisDB:
         cls.lua_token_bucket = client.register_script(cls.LUA_TOKEN_BUCKET_SCRIPT)
 
     def __open__(self):
+        """
+        Open Redis connection with connection pooling for better performance
+        under high concurrency.
+        """
         try:
-            conn_params = {
-                "host": self.config["host"].split(":")[0],
-                "port": int(self.config.get("host", ":6379").split(":")[1]),
-                "db": int(self.config.get("db", 1)),
+            host = self.config["host"].split(":")[0]
+            port = int(self.config.get("host", ":6379").split(":")[1])
+            db = int(self.config.get("db", 1))
+            
+            # Connection pool configuration for high concurrency
+            pool_params = {
+                "host": host,
+                "port": port,
+                "db": db,
                 "decode_responses": True,
+                "max_connections": int(os.environ.get("REDIS_MAX_CONNECTIONS", "50")),
+                "socket_timeout": float(os.environ.get("REDIS_SOCKET_TIMEOUT", "5.0")),
+                "socket_connect_timeout": float(os.environ.get("REDIS_CONNECT_TIMEOUT", "5.0")),
+                "retry_on_timeout": True,
+                "health_check_interval": 30,
             }
+            
             username = self.config.get("username")
             if username:
-                conn_params["username"] = username
+                pool_params["username"] = username
             password = self.config.get("password")
             if password:
-                conn_params["password"] = password
+                pool_params["password"] = password
 
-            self.REDIS = redis.StrictRedis(**conn_params)
+            # Create connection pool
+            self._pool = redis.ConnectionPool(**pool_params)
+            self.REDIS = redis.StrictRedis(connection_pool=self._pool)
 
             self.register_scripts()
+            logging.info(f"Redis connection pool initialized with max_connections={pool_params['max_connections']}")
         except Exception as e:
             logging.warning(f"Redis can't be connected. Error: {str(e)}")
         return self.REDIS
+    
+    def close(self):
+        """Close the Redis connection pool."""
+        if self._pool:
+            try:
+                self._pool.disconnect()
+                logging.info("Redis connection pool closed")
+            except Exception as e:
+                logging.warning(f"Error closing Redis pool: {e}")
+            finally:
+                self._pool = None
+                self.REDIS = None
 
     def health(self):
         self.REDIS.ping()

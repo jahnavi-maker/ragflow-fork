@@ -1112,6 +1112,13 @@ def get_queue_length(priority):
 
 
 def doc_upload_and_parse(conversation_id, file_objs, user_id):
+    """
+    Upload and parse documents with proper resource management.
+    
+    This function handles document upload and parsing with:
+    - Managed thread pool for parallel processing
+    - Proper cleanup of resources on completion or error
+    """
     from api.db.services.api_service import API4ConversationService
     from api.db.services.conversation_service import ConversationService
     from api.db.services.dialog_service import DialogService
@@ -1119,6 +1126,7 @@ def doc_upload_and_parse(conversation_id, file_objs, user_id):
     from api.db.services.llm_service import LLMBundle
     from api.db.services.user_service import TenantService
     from rag.app import audio, email, naive, picture, presentation
+    from common.resource_manager import get_resource_manager
 
     e, conv = ConversationService.get_by_id(conversation_id)
     if not e:
@@ -1149,7 +1157,11 @@ def doc_upload_and_parse(conversation_id, file_objs, user_id):
         ParserType.EMAIL.value: email
     }
     parser_config = {"chunk_token_num": 4096, "delimiter": "\n!?;。；！？", "layout_recognize": "Plain Text", "table_context_size": 0, "image_context_size": 0}
-    exe = ThreadPoolExecutor(max_workers=12)
+    
+    # Use managed thread pool instead of creating a new one each time
+    # This prevents resource leaks and ensures proper cleanup
+    exe = get_resource_manager().get_thread_pool("doc_parser", max_workers=12)
+    
     threads = []
     doc_nm = {}
     for d, blob in files:
@@ -1165,32 +1177,39 @@ def doc_upload_and_parse(conversation_id, file_objs, user_id):
         }
         threads.append(exe.submit(FACTORY.get(d["parser_id"], naive).chunk, d["name"], blob, **kwargs))
 
-    for (docinfo, _), th in zip(files, threads):
-        docs = []
-        doc = {
-            "doc_id": docinfo["id"],
-            "kb_id": [kb.id]
-        }
-        for ck in th.result():
-            d = deepcopy(doc)
-            d.update(ck)
-            d["id"] = xxhash.xxh64((ck["content_with_weight"] + str(d["doc_id"])).encode("utf-8")).hexdigest()
-            d["create_time"] = str(datetime.now()).replace("T", " ")[:19]
-            d["create_timestamp_flt"] = datetime.now().timestamp()
-            if not d.get("image"):
+    docs = []
+    try:
+        for (docinfo, _), th in zip(files, threads):
+            doc = {
+                "doc_id": docinfo["id"],
+                "kb_id": [kb.id]
+            }
+            for ck in th.result():
+                d = deepcopy(doc)
+                d.update(ck)
+                d["id"] = xxhash.xxh64((ck["content_with_weight"] + str(d["doc_id"])).encode("utf-8")).hexdigest()
+                d["create_time"] = str(datetime.now()).replace("T", " ")[:19]
+                d["create_timestamp_flt"] = datetime.now().timestamp()
+                if not d.get("image"):
+                    docs.append(d)
+                    continue
+
+                output_buffer = BytesIO()
+                if isinstance(d["image"], bytes):
+                    output_buffer = BytesIO(d["image"])
+                else:
+                    d["image"].save(output_buffer, format='JPEG')
+
+                settings.STORAGE_IMPL.put(kb.id, d["id"], output_buffer.getvalue())
+                d["img_id"] = "{}-{}".format(kb.id, d["id"])
+                d.pop("image", None)
                 docs.append(d)
-                continue
-
-            output_buffer = BytesIO()
-            if isinstance(d["image"], bytes):
-                output_buffer = BytesIO(d["image"])
-            else:
-                d["image"].save(output_buffer, format='JPEG')
-
-            settings.STORAGE_IMPL.put(kb.id, d["id"], output_buffer.getvalue())
-            d["img_id"] = "{}-{}".format(kb.id, d["id"])
-            d.pop("image", None)
-            docs.append(d)
+    except Exception as e:
+        # Cancel any pending futures on error
+        for th in threads:
+            if not th.done():
+                th.cancel()
+        raise
 
     parser_ids = {d["id"]: d["parser_id"] for d, _ in files}
     docids = [d["id"] for d, _ in files]

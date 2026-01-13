@@ -17,6 +17,7 @@ import time
 start_ts = time.time()
 
 import asyncio
+import gc
 import socket
 import concurrent
 # from beartype import BeartypeConf
@@ -32,6 +33,10 @@ from api.db.services.pipeline_operation_log_service import PipelineOperationLogS
 from api.db.joint_services.memory_message_service import handle_save_to_memory_task
 from common.connection_utils import timeout
 from common.metadata_utils import update_metadata_to, metadata_schema
+from common.resource_manager import (
+    get_resource_manager, ThreadSafeCounter, AdaptiveSemaphore,
+    ManagedThreadPool, BoundedMemoryBuffer, chunk_size_estimator
+)
 from rag.utils.base64_image import image2id
 from rag.utils.raptor_utils import should_skip_raptor, get_skip_reason
 from common.log_utils import init_root_logger
@@ -108,23 +113,96 @@ UNACKED_ITERATOR = None
 CONSUMER_NO = "0" if len(sys.argv) < 2 else sys.argv[1]
 CONSUMER_NAME = "task_executor_" + CONSUMER_NO
 BOOT_AT = datetime.now().astimezone().isoformat(timespec="milliseconds")
-PENDING_TASKS = 0
-LAG_TASKS = 0
-DONE_TASKS = 0
-FAILED_TASKS = 0
 
+# Thread-safe counters for task metrics
+_pending_tasks_counter = ThreadSafeCounter(0)
+_lag_tasks_counter = ThreadSafeCounter(0)
+_done_tasks_counter = ThreadSafeCounter(0)
+_failed_tasks_counter = ThreadSafeCounter(0)
+
+# Thread-safe current tasks tracking
+_current_tasks_lock = threading.Lock()
 CURRENT_TASKS = {}
 
+# Configuration from environment
 MAX_CONCURRENT_TASKS = int(os.environ.get('MAX_CONCURRENT_TASKS', "5"))
 MAX_CONCURRENT_CHUNK_BUILDERS = int(os.environ.get('MAX_CONCURRENT_CHUNK_BUILDERS', "1"))
 MAX_CONCURRENT_MINIO = int(os.environ.get('MAX_CONCURRENT_MINIO', '10'))
+
+# Use adaptive semaphores from resource manager for better resource management
+# These will be initialized lazily when first accessed
+_task_limiter: AdaptiveSemaphore = None
+_chunk_limiter: AdaptiveSemaphore = None
+_embed_limiter: AdaptiveSemaphore = None
+_minio_limiter: AdaptiveSemaphore = None
+_kg_limiter: AdaptiveSemaphore = None
+
+# Legacy semaphores for backward compatibility (will be deprecated)
 task_limiter = asyncio.Semaphore(MAX_CONCURRENT_TASKS)
 chunk_limiter = asyncio.Semaphore(MAX_CONCURRENT_CHUNK_BUILDERS)
 embed_limiter = asyncio.Semaphore(MAX_CONCURRENT_CHUNK_BUILDERS)
 minio_limiter = asyncio.Semaphore(MAX_CONCURRENT_MINIO)
 kg_limiter = asyncio.Semaphore(2)
+
 WORKER_HEARTBEAT_TIMEOUT = int(os.environ.get('WORKER_HEARTBEAT_TIMEOUT', '120'))
 stop_event = threading.Event()
+
+# Global thread pool for TOC building (managed lifecycle)
+_toc_thread_pool: ManagedThreadPool = None
+_toc_pool_lock = threading.Lock()
+
+
+def _get_adaptive_semaphore(name: str, default_limit: int) -> AdaptiveSemaphore:
+    """Get or create an adaptive semaphore from the resource manager."""
+    return get_resource_manager().get_semaphore(name, default_limit)
+
+
+def _get_toc_thread_pool() -> ManagedThreadPool:
+    """Get or create the TOC thread pool with proper lifecycle management."""
+    global _toc_thread_pool
+    if _toc_thread_pool is None:
+        with _toc_pool_lock:
+            if _toc_thread_pool is None:
+                _toc_thread_pool = get_resource_manager().get_thread_pool(
+                    "toc_builder", max_workers=4
+                )
+    return _toc_thread_pool
+
+
+def _add_current_task(task_id: str, task: dict) -> None:
+    """Thread-safe addition of current task."""
+    with _current_tasks_lock:
+        CURRENT_TASKS[task_id] = copy.deepcopy(task)
+
+
+def _remove_current_task(task_id: str) -> None:
+    """Thread-safe removal of current task."""
+    with _current_tasks_lock:
+        CURRENT_TASKS.pop(task_id, None)
+
+
+def _get_current_tasks_copy() -> dict:
+    """Thread-safe copy of current tasks."""
+    with _current_tasks_lock:
+        return copy.deepcopy(CURRENT_TASKS)
+
+
+# Property-like accessors for backward compatibility
+@property
+def PENDING_TASKS():
+    return _pending_tasks_counter.get()
+
+@property
+def LAG_TASKS():
+    return _lag_tasks_counter.get()
+
+@property
+def DONE_TASKS():
+    return _done_tasks_counter.get()
+
+@property
+def FAILED_TASKS():
+    return _failed_tasks_counter.get()
 
 
 def signal_handler(sig, frame):
@@ -903,6 +981,12 @@ async def insert_es(task_id, task_tenant_id, task_dataset_id, chunks, progress_c
 
 @timeout(60 * 60 * 3, 1)
 async def do_handle_task(task):
+    """
+    Handle a document processing task with proper resource management.
+    
+    This function processes various task types (memory, dataflow, raptor, graphrag, etc.)
+    with thread-safe resource management and proper cleanup.
+    """
     task_type = task.get("task_type", "")
 
     if task_type == "memory":
@@ -926,8 +1010,11 @@ async def do_handle_task(task):
     task_document_name = task["name"]
     task_parser_config = task["parser_config"]
     task_start_ts = timer()
-    toc_thread = None
-    executor = concurrent.futures.ThreadPoolExecutor()
+    toc_future = None
+    
+    # Use managed thread pool instead of creating a new one each time
+    # This prevents resource leaks and ensures proper cleanup
+    toc_pool = _get_toc_thread_pool()
 
     # prepare the progress callback function
     progress_callback = partial(set_progress, task_id, task_from_page, task_to_page)
@@ -1087,7 +1174,8 @@ async def do_handle_task(task):
         logging.info(progress_message)
         progress_callback(msg=progress_message)
         if task["parser_id"].lower() == "naive" and task["parser_config"].get("toc_extraction", False):
-            toc_thread = executor.submit(build_TOC, task, chunks, progress_callback)
+            # Use managed thread pool for TOC building
+            toc_future = toc_pool.submit(build_TOC, task, chunks, progress_callback)
 
     chunk_count = len(set([chunk["id"] for chunk in chunks]))
     start_ts = timer()
@@ -1112,8 +1200,8 @@ async def do_handle_task(task):
 
         progress_callback(msg="Indexing done ({:.2f}s).".format(timer() - start_ts))
 
-        if toc_thread:
-            d = toc_thread.result()
+        if toc_future:
+            d = toc_future.result()
             if d:
                 if not await _maybe_insert_es([d]):
                     return
@@ -1132,6 +1220,10 @@ async def do_handle_task(task):
         )
 
     finally:
+        # Cleanup: cancel pending TOC future if task was canceled
+        if toc_future and not toc_future.done():
+            toc_future.cancel()
+        
         if has_canceled(task_id):
             try:
                 exists = await asyncio.to_thread(
@@ -1149,10 +1241,21 @@ async def do_handle_task(task):
             except Exception as e:
                 logging.exception(
                     f"Remove doc({task_doc_id}) from docStore failed when task({task_id}) canceled, exception: {e}")
+        
+        # Trigger garbage collection for large document chunks
+        del chunks
+        gc.collect()
 
 
 async def handle_task():
-    global DONE_TASKS, FAILED_TASKS
+    """
+    Handle a single task from the queue with proper resource tracking.
+    
+    This function:
+    - Collects tasks from Redis queue
+    - Tracks task execution with thread-safe counters
+    - Ensures proper cleanup on success or failure
+    """
     redis_msg, task = await collect()
     if not task:
         await asyncio.sleep(5)
@@ -1162,16 +1265,21 @@ async def handle_task():
     pipeline_task_type = TASK_TYPE_TO_PIPELINE_TASK_TYPE.get(task_type,
                                                              PipelineTaskType.PARSE) or PipelineTaskType.PARSE
     task_id = task["id"]
+    
+    # Record task start in resource manager
+    get_resource_manager().record_task_start()
+    
     try:
         logging.info(f"handle_task begin for task {json.dumps(task)}")
-        CURRENT_TASKS[task["id"]] = copy.deepcopy(task)
+        _add_current_task(task["id"], task)
         await do_handle_task(task)
-        DONE_TASKS += 1
-        CURRENT_TASKS.pop(task_id, None)
+        _done_tasks_counter.increment()
+        _remove_current_task(task_id)
         logging.info(f"handle_task done for task {json.dumps(task)}")
     except Exception as e:
-        FAILED_TASKS += 1
-        CURRENT_TASKS.pop(task_id, None)
+        _failed_tasks_counter.increment()
+        _remove_current_task(task_id)
+        get_resource_manager().record_task_error()
         try:
             err_msg = str(e)
             while isinstance(e, exceptiongroup.ExceptionGroup):
@@ -1207,10 +1315,13 @@ async def get_server_ip() -> str:
 
 async def report_status():
     """
-    Periodically reports the executor's heartbeat
+    Periodically reports the executor's heartbeat with resource metrics.
+    
+    This function:
+    - Reports heartbeat to Redis for health monitoring
+    - Includes resource usage metrics from the resource manager
+    - Cleans up expired worker registrations
     """
-    global PENDING_TASKS, LAG_TASKS, DONE_TASKS, FAILED_TASKS
-
     ip_address = await get_server_ip()
     pid = os.getpid()
 
@@ -1222,22 +1333,38 @@ async def report_status():
         now = datetime.now()
         now_ts = now.timestamp()
 
+        # Get queue info
         group_info = REDIS_CONN.queue_info(settings.get_svr_queue_name(0), SVR_CONSUMER_GROUP_NAME) or {}
-        PENDING_TASKS = int(group_info.get("pending", 0))
-        LAG_TASKS = int(group_info.get("lag", 0))
+        pending_tasks = int(group_info.get("pending", 0))
+        lag_tasks = int(group_info.get("lag", 0))
+        
+        # Update thread-safe counters
+        _pending_tasks_counter.set(pending_tasks)
+        _lag_tasks_counter.set(lag_tasks)
 
-        current = copy.deepcopy(CURRENT_TASKS)
+        # Get current tasks thread-safely
+        current = _get_current_tasks_copy()
+        
+        # Get resource metrics
+        resource_metrics = get_resource_manager().get_system_metrics()
+        
         heartbeat = json.dumps({
             "ip_address": ip_address,
             "pid": pid,
             "name": CONSUMER_NAME,
             "now": now.astimezone().isoformat(timespec="milliseconds"),
             "boot_at": BOOT_AT,
-            "pending": PENDING_TASKS,
-            "lag": LAG_TASKS,
-            "done": DONE_TASKS,
-            "failed": FAILED_TASKS,
+            "pending": pending_tasks,
+            "lag": lag_tasks,
+            "done": _done_tasks_counter.get(),
+            "failed": _failed_tasks_counter.get(),
             "current": current,
+            "resource_metrics": {
+                "memory_percent": resource_metrics.get("system", {}).get("memory_percent", 0),
+                "cpu_percent": resource_metrics.get("system", {}).get("cpu_percent", 0),
+                "total_tasks": resource_metrics.get("total_tasks", 0),
+                "total_errors": resource_metrics.get("total_errors", 0),
+            }
         })
 
         # Report heartbeat to Redis
@@ -1291,6 +1418,14 @@ async def task_manager():
 
 
 async def main():
+    """
+    Main entry point for the task executor with proper resource lifecycle management.
+    
+    This function:
+    - Initializes all settings and resources
+    - Manages the task processing loop
+    - Ensures proper cleanup on shutdown
+    """
     # Stagger executor startup to prevent connection storm to Infinity
     # Extract worker number from CONSUMER_NAME (e.g., "task_executor_abc123_5" -> 5)
     try:
@@ -1318,6 +1453,11 @@ async def main():
     settings.check_and_install_torch()
     logging.info(f'default embedding config: {settings.EMBEDDING_CFG}')
     settings.print_rag_settings()
+    
+    # Initialize resource manager
+    resource_mgr = get_resource_manager()
+    logging.info("Resource manager initialized")
+    
     if sys.platform != "win32":
         signal.signal(signal.SIGUSR1, start_tracemalloc_and_snapshot)
         signal.signal(signal.SIGUSR2, stop_tracemalloc)
@@ -1337,12 +1477,27 @@ async def main():
             await task_limiter.acquire()
             t = asyncio.create_task(task_manager())
             tasks.append(t)
+            
+            # Periodically clean up completed tasks from the list to prevent memory growth
+            if len(tasks) > 100:
+                tasks = [t for t in tasks if not t.done()]
     finally:
+        logging.info("Shutting down task executor...")
+        
+        # Cancel all pending tasks
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        
+        # Cancel report task
         report_task.cancel()
         await asyncio.gather(report_task, return_exceptions=True)
+        
+        # Shutdown resource manager (cleans up thread pools, etc.)
+        resource_mgr.shutdown()
+        
+        logging.info("Task executor shutdown complete")
+    
     logging.error("BUG!!! You should not reach here!!!")
 
 
