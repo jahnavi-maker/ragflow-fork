@@ -927,7 +927,12 @@ async def do_handle_task(task):
     task_parser_config = task["parser_config"]
     task_start_ts = timer()
     toc_thread = None
-    executor = concurrent.futures.ThreadPoolExecutor()
+    # Avoid leaking threads by creating a per-task executor without shutting it down.
+    # Use a small, bounded pool and ensure it is always cleaned up.
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=int(os.environ.get("TOC_MAX_WORKERS", "1")),
+        thread_name_prefix="toc_builder",
+    )
 
     # prepare the progress callback function
     progress_callback = partial(set_progress, task_id, task_from_page, task_to_page)
